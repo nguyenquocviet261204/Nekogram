@@ -11,7 +11,7 @@ jobs:
       CCACHE_HARDLINK: "true"
       CCACHE_NOHASHDIR: "true"
       CCACHE_MAXSIZE: "4G"
-      CMAKE_BUILD_PARALLEL_LEVEL: "3"
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -36,7 +36,7 @@ jobs:
           remove_stale_cache: false
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
@@ -55,7 +55,7 @@ jobs:
           }
           yes | "$SDKM" --licenses >/dev/null 2>&1 || true
 
-      - name: Restrict Build to arm64-v8a & Configure Gradle
+      - name: Configure arm64-v8a, Disable Full-LTO OOM & Set Gradle Props
         env:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
@@ -97,9 +97,25 @@ jobs:
           if marker in ltxt and "abiFilters 'arm64-v8a'" not in ltxt:
               ltxt = ltxt.replace(marker, marker + "\n        ndk { abiFilters 'arm64-v8a' }")
               lib_gradle.write_text(ltxt, encoding="utf-8")
+
+          # Disable monolithic -flto=full and full DWARF -g so ld.lld fits easily in 16 GB RAM
+          cmake_root = Path("TMessagesProj/jni/CMakeLists.txt")
+          ctxt = cmake_root.read_text(encoding="utf-8")
+          ctxt = ctxt.replace('set(CMAKE_CXX_FLAGS "-DANDROID -g")', 'set(CMAKE_CXX_FLAGS "-DANDROID -g0")')
+          ctxt = ctxt.replace('-D_LARGEFILE_SOURCE=1 -g ', '-D_LARGEFILE_SOURCE=1 -g0 ')
+          ctxt = ctxt.replace(" -flto=full", "").replace("-flto=full ", "").replace("-flto=full", "")
+          cmake_root.write_text(ctxt, encoding="utf-8")
+
+          for p in Path("TMessagesProj/jni").rglob("*"):
+              if p.is_file() and (p.name == "CMakeLists.txt" or p.suffix == ".cmake"):
+                  raw = p.read_text(encoding="utf-8", errors="ignore")
+                  if "-flto=full" in raw or "-flto=thin" in raw:
+                      raw2 = raw.replace(" -flto=full", "").replace(" -flto=thin", "").replace("-flto=full", "").replace("-flto=thin", "")
+                      p.write_text(raw2, encoding="utf-8")
+                      print("Stripped LTO from:", p)
           PY
 
-          git diff TMessagesProj_App/build.gradle TMessagesProj/build.gradle
+          git diff TMessagesProj_App/build.gradle TMessagesProj/build.gradle TMessagesProj/jni/CMakeLists.txt
 
       - name: Build arm64 Debug APK (side-by-side tw.nekomimi.nekogram.beta)
         run: |
