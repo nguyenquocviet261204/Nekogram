@@ -22,10 +22,21 @@ jobs:
           java-version: '25'
           distribution: 'temurin'
 
-      - name: Set up Android SDK 37 + NDK 27.3 + CMake
+      - name: Set up Android SDK + NDK 27.3 + CMake
         uses: android-actions/setup-android@v4
-        with:
-          packages: "build-tools;37.0.0 ndk;27.3.13750724 platforms;android-37 cmake;3.22.1"
+
+      - name: Install Android 37 Platform, Build-Tools, NDK & CMake
+        run: |
+          SDKM="$(which sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+          echo "Using sdkmanager: $SDKM"
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          "$SDKM" "ndk;27.3.13750724" "cmake;3.22.1"
+          PLAT=$("$SDKM" --list --channel=3 | grep -oE 'platforms;android-37[^ |]*' | head -n 1 || true)
+          BT=$("$SDKM" --list --channel=3 | grep -oE 'build-tools;37\.0\.0[^ |]*' | head -n 1 || true)
+          echo "Resolved platform=$PLAT build-tools=$BT"
+          [ -n "$PLAT" ] && "$SDKM" --channel=3 "$PLAT"
+          [ -n "$BT" ] && "$SDKM" --channel=3 "$BT"
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
 
       - name: Configure Gradle, local.properties & google-services.json
         env:
