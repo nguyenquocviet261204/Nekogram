@@ -6,14 +6,25 @@ on:
 jobs:
   build-arm64:
     runs-on: ubuntu-24.04
+    env:
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_HARDLINK: "true"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_MAXSIZE: "4G"
+      CMAKE_BUILD_PARALLEL_LEVEL: "3"
     steps:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
 
-      - name: Free Disk Space (preserve Android SDK)
+      - name: Free Disk Space & Add Swap (preserve Android SDK)
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo fallocate -l 6G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
           df -h
 
       - name: Set up JDK 25
@@ -22,30 +33,32 @@ jobs:
           java-version: '25'
           distribution: 'temurin'
 
-      - name: Set up Android SDK + NDK 27.3 + CMake
+      - name: Set up ccache
+        uses: Chocobo1/setup-ccache-action@v1
+        with:
+          remove_stale_cache: false
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK 37.0 + NDK 27.3 + CMake
         uses: android-actions/setup-android@v4
+        with:
+          packages: "build-tools;37.0.0 ndk;27.3.13750724 platforms;android-37.0 cmake;3.22.1"
 
-      - name: Install Android 37 Platform, Build-Tools, NDK & CMake
-        run: |
-          SDKM="$(which sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
-          echo "Using sdkmanager: $SDKM"
-          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
-          "$SDKM" "ndk;27.3.13750724" "cmake;3.22.1"
-          PLAT=$("$SDKM" --list --channel=3 | grep -oE 'platforms;android-37[^ |]*' | head -n 1 || true)
-          BT=$("$SDKM" --list --channel=3 | grep -oE 'build-tools;37\.0\.0[^ |]*' | head -n 1 || true)
-          echo "Resolved platform=$PLAT build-tools=$BT"
-          [ -n "$PLAT" ] && "$SDKM" --channel=3 "$PLAT"
-          [ -n "$BT" ] && "$SDKM" --channel=3 "$BT"
-          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
-
-      - name: Configure Gradle, local.properties & google-services.json
+      - name: Restrict Build to arm64-v8a & Configure Gradle
         env:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           mkdir -p ~/.gradle
-          printf 'org.gradle.caching=true\norg.gradle.parallel=true\norg.gradle.jvmargs=-Xmx10g -Dfile.encoding=UTF-8 -XX:+UseParallelGC\n' >> ~/.gradle/gradle.properties
+          cat <<'EOF' >> ~/.gradle/gradle.properties
+          org.gradle.caching=true
+          org.gradle.parallel=true
+          org.gradle.workers.max=2
+          org.gradle.jvmargs=-Xmx5g -Dfile.encoding=UTF-8 -XX:+UseParallelGC
+          EOF
 
           if [ -z "$API_ID" ] || [ -z "$API_HASH" ]; then
             echo "ERROR: Missing API_ID or API_HASH secrets (get them free at https://my.telegram.org)"
@@ -60,11 +73,32 @@ jobs:
             python3 -c 'import json; json.dump({"project_info":{"project_number":"100000000000","project_id":"nekogram-os7-local","storage_bucket":"nekogram-os7-local.appspot.com"},"client":[{"client_info":{"mobilesdk_app_id":"1:100000000000:android:0000000000000000000001","android_client_info":{"package_name":"tw.nekomimi.nekogram.beta"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyDummyLocalBuildKeyForNekogramOS7"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}},{"client_info":{"mobilesdk_app_id":"1:100000000000:android:0000000000000000000002","android_client_info":{"package_name":"tw.nekomimi.nekogram"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyDummyLocalBuildKeyForNekogramOS7"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}}],"configuration_version":"1"}, open("TMessagesProj_App/google-services.json", "w"), indent=2)'
           fi
 
+          python3 - <<'PY'
+          from pathlib import Path
+
+          app_gradle = Path("TMessagesProj_App/build.gradle")
+          txt = app_gradle.read_text(encoding="utf-8")
+          txt = txt.replace("universalApk true", "universalApk false")
+          txt = txt.replace('include "armeabi-v7a", "arm64-v8a", "x86", "x86_64"', 'include "arm64-v8a"')
+          app_gradle.write_text(txt, encoding="utf-8")
+
+          lib_gradle = Path("TMessagesProj/build.gradle")
+          ltxt = lib_gradle.read_text(encoding="utf-8")
+          marker = "vectorDrawables.generatedDensities = ['mdpi', 'hdpi', 'xhdpi', 'xxhdpi']"
+          if marker in ltxt and "abiFilters 'arm64-v8a'" not in ltxt:
+              ltxt = ltxt.replace(marker, marker + "\n        ndk { abiFilters 'arm64-v8a' }")
+              lib_gradle.write_text(ltxt, encoding="utf-8")
+          PY
+
+          git diff TMessagesProj_App/build.gradle TMessagesProj/build.gradle
+
       - name: Build arm64 Debug APK (side-by-side tw.nekomimi.nekogram.beta)
-        run: ./gradlew :TMessagesProj_App:assembleDebug -PabiFilters=arm64-v8a
+        run: |
+          ./gradlew :TMessagesProj_App:assembleDebug --no-daemon --stacktrace
+          ls -lh TMessagesProj_App/build/outputs/apk/debug/
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Nekogram-OS7-LiquidGlass-arm64
-          path: TMessagesProj_App/build/outputs/apk/debug/*arm64*.apk
+          path: TMessagesProj_App/build/outputs/apk/debug/*.apk
