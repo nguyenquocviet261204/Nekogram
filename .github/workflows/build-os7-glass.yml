@@ -55,7 +55,7 @@ jobs:
           }
           yes | "$SDKM" --licenses >/dev/null 2>&1 || true
 
-      - name: Configure arm64-v8a, Disable Full-LTO OOM & Set Gradle Props
+      - name: Configure arm64-v8a, Own Fork Keystore + Colorado Cert & Gradle Props
         env:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
@@ -74,7 +74,29 @@ jobs:
             exit 1
           fi
 
-          printf 'apiId=%s\napiHash=%s\nmapsApiKey=unused\nhelperBotId=0\nhelperBotUsername=\nsentryDsn=\n' "$API_ID" "$API_HASH" > local.properties
+          # Generate fork debug signing keystore and match TMessagesProj/jni/colorado/colorado.h to our own cert
+          rm -f "$PWD/fork-debug.jks" "$PWD/fork-debug.cer"
+          keytool -genkeypair -v \
+            -keystore "$PWD/fork-debug.jks" \
+            -storepass nekogramos7 \
+            -keypass nekogramos7 \
+            -alias nekoglass \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Nekogram OS7 Glass Fork, OU=Dev, O=Local, L=Local, S=Local, C=VN"
+          keytool -exportcert -keystore "$PWD/fork-debug.jks" -storepass nekogramos7 -alias nekoglass -file "$PWD/fork-debug.cer"
+
+          cat <<EOF > local.properties
+          apiId=$API_ID
+          apiHash=$API_HASH
+          mapsApiKey=unused
+          helperBotId=0
+          helperBotUsername=
+          sentryDsn=
+          storeFile=$PWD/fork-debug.jks
+          storePassword=nekogramos7
+          keyAlias=nekoglass
+          keyPassword=nekogramos7
+          EOF
 
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             echo "$GOOGLE_SERVICES_JSON" | base64 --decode > TMessagesProj_App/google-services.json
@@ -83,8 +105,21 @@ jobs:
           fi
 
           python3 - <<'PY'
+          import re, zlib
           from pathlib import Path
 
+          # 1. Configure colorado.h to verify our own fork keystore certificate
+          der = Path("fork-debug.cer").read_bytes()
+          cert_size = f"0x{len(der):x}"
+          cert_hash = f"0x{(zlib.crc32(der) & 0xffffffff):08x}"
+          col_h = Path("TMessagesProj/jni/colorado/colorado.h")
+          col_txt = col_h.read_text(encoding="utf-8")
+          col_txt = re.sub(r"#define CERT_HASH\s+0x[0-9a-fA-F]+", f"#define CERT_HASH {cert_hash}", col_txt)
+          col_txt = re.sub(r"#define CERT_SIZE\s+0x[0-9a-fA-F]+", f"#define CERT_SIZE {cert_size}", col_txt)
+          col_h.write_text(col_txt, encoding="utf-8")
+          print(f"Configured colorado.h for fork cert: CERT_SIZE={cert_size} CERT_HASH={cert_hash}")
+
+          # 2. Restrict build to arm64-v8a only
           app_gradle = Path("TMessagesProj_App/build.gradle")
           txt = app_gradle.read_text(encoding="utf-8")
           txt = txt.replace("universalApk true", "universalApk false")
@@ -98,7 +133,7 @@ jobs:
               ltxt = ltxt.replace(marker, marker + "\n        ndk { abiFilters 'arm64-v8a' }")
               lib_gradle.write_text(ltxt, encoding="utf-8")
 
-          # Disable monolithic -flto=full and full DWARF -g so ld.lld fits easily in 16 GB RAM
+          # 3. Disable monolithic -flto=full and full DWARF -g so ld.lld fits easily in 16 GB RAM
           cmake_root = Path("TMessagesProj/jni/CMakeLists.txt")
           ctxt = cmake_root.read_text(encoding="utf-8")
           ctxt = ctxt.replace('set(CMAKE_CXX_FLAGS "-DANDROID -g")', 'set(CMAKE_CXX_FLAGS "-DANDROID -g0")')
@@ -110,12 +145,12 @@ jobs:
               if p.is_file() and (p.name == "CMakeLists.txt" or p.suffix == ".cmake"):
                   raw = p.read_text(encoding="utf-8", errors="ignore")
                   if "-flto=full" in raw or "-flto=thin" in raw:
-                      raw2 = raw.replace(" -flto=full", "").replace(" -flto=thin", "").replace("-flto=full", "").replace("-flto=thin", "")
+                      raw2 = raw.replace(" -flto=full", "").replace("-flto=thin", "").replace("-flto=full", "").replace("-flto=thin", "")
                       p.write_text(raw2, encoding="utf-8")
                       print("Stripped LTO from:", p)
           PY
 
-          git diff TMessagesProj_App/build.gradle TMessagesProj/build.gradle TMessagesProj/jni/CMakeLists.txt
+          git diff TMessagesProj/jni/colorado/colorado.h TMessagesProj_App/build.gradle TMessagesProj/build.gradle TMessagesProj/jni/CMakeLists.txt
 
       - name: Build arm64 Debug APK (side-by-side tw.nekomimi.nekogram.beta)
         run: |
