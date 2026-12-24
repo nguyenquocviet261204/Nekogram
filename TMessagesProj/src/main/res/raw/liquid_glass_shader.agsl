@@ -1,3 +1,7 @@
+// OriginOS 7 (GLASS_EFFECT_L1/L2) + QWEA0 Optical Upgrade for Nekogram / Telegram Android
+// Drop-in replacement for TMessagesProj/src/main/res/raw/liquid_glass_shader.agsl
+// Preserves 100% of upstream uniforms; requires zero Java/Kotlin/NDK modifications.
+
 uniform shader img;
 
 uniform float2 center;
@@ -8,40 +12,110 @@ uniform float refract_index;
 uniform float refract_intensity;
 uniform float4 foreground_color_premultiplied;
 
-half sdfRect(half2 p, half4 r) {
-  r.xy = (p.x > 0.0) ? r.xy : r.zw;
-  r.x  = (p.y > 0.0) ? r.x  : r.y;
-  half2 q = abs(p) - size + r.x;
-  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r.x;
+float sdfRect(float2 p, float4 r) {
+  float2 rx = (p.x > 0.0) ? r.xy : r.zw;
+  float rad = (p.y > 0.0) ? rx.x : rx.y;
+  float2 q = abs(p) - size + rad;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
+}
+
+float3 vibrancyAdjust(float3 col, float satFactor) {
+  float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
+  float satNow = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));
+  float room = 1.0 - smoothstep(0.20, 0.85, satNow);
+  float hl = 1.0 - smoothstep(0.75, 0.98, lum);
+  float amount = 1.0 + (satFactor - 1.0) * mix(0.30, 1.0, room * hl);
+  return clamp(mix(float3(lum), col, amount), float3(0.0), float3(1.0));
 }
 
 half4 srcOver(half4 src, half4 dst) {
-    half3 outRGB = (src.rgb + dst.rgb * (1.0 - src.a));
-    float outA = src.a + (1.0 - src.a) * dst.a;
-    return half4(outRGB, outA);
+  half3 outRGB = src.rgb + dst.rgb * (1.0 - src.a);
+  half outA = src.a + (1.0 - src.a) * dst.a;
+  return half4(outRGB, outA);
 }
 
 half4 main(in float2 fragCoord) {
-  half2 p = fragCoord - center;
-  half sdRaw = sdfRect(p, radius);
-  half2 uv = fragCoord;
-  // past the edge the lens goes on as at the edge: the outline clips it, but a downsampled glass is upscaled over it
-  half sd = min(sdRaw, 0.0);
-  half sdX = sdfRect(p + half2(1.0, 0.0), radius);
-  half sdY = sdfRect(p + half2(0.0, 1.0), radius);
+  float2 p = fragCoord - center;
+  float sdRaw = sdfRect(p, radius);
+  float sd = min(sdRaw, 0.0);
+  float sdX = sdfRect(p + float2(1.0, 0.0), radius);
+  float sdY = sdfRect(p + float2(0.0, 1.0), radius);
 
-  half n_cos = max(thickness + sd, 0.0) / thickness;
-  half n_cos2 = n_cos * n_cos;
-  half n_sin = sqrt(1.0 - n_cos2);
-  half3 normal = normalize(half3((sdX - sdRaw) * n_cos, (sdY - sdRaw) * n_cos, n_sin));
+  float safeThick = max(thickness, 1.0);
+  float2 grad2 = float2(sdX - sdRaw, sdY - sdRaw);
+  float gLen = length(grad2);
+  float2 nOut = gLen > 0.0001 ? (grad2 / gLen) : float2(0.0, -1.0);
 
-  half3 refract_vec = refract(half3(0.0, 0.0, -1.0), normal, 1.0 / refract_index);
-  half h = sd < -thickness ? thickness : sqrt(sd * (-2.0 * thickness - sd));
-  half refract_length = (h + 8.0 * thickness) / -refract_vec.z;
+  // 1. Snell refraction + QWEA0 inverse-power rim compression (falloff = 2.0)
+  // Keeps interior text/icons crisp while compressing detail into the outer meniscus
+  float t = clamp(-sd / safeThick, 0.0, 1.0);
+  float gB = 0.04; // pow(5.0, -2.0)
+  float slope = (pow(1.0 + 4.0 * t, -2.0) - gB) / (1.0 - gB);
 
-  uv += refract_vec.xy * refract_length * refract_intensity;
-  // on a small shape the edge samples past the far side: stay within the shape, whatever the grid of a downsampled node
-  uv = clamp(uv, center - size + 0.5, center + size - 0.5);
+  float n_cos = max(safeThick + sd, 0.0) / safeThick;
+  float n_sin = sqrt(max(1.0 - n_cos * n_cos, 0.0));
+  float3 normal = normalize(float3(nOut.x * n_cos, nOut.y * n_cos, max(n_sin, 0.001)));
 
-  return srcOver(half4(foreground_color_premultiplied), img.eval(uv));
+  float3 refract_vec = refract(float3(0.0, 0.0, -1.0), normal, 1.0 / max(refract_index, 1.001));
+  float h = sd < -safeThick ? safeThick : sqrt(max(sd * (-2.0 * safeThick - sd), 0.0));
+  float refract_length = (h + 7.0 * safeThick) / max(-refract_vec.z, 0.15);
+
+  // Blend Snell displacement with inverse-power rim focus
+  float2 disp = refract_vec.xy * refract_length * refract_intensity * mix(0.35, 1.18, slope);
+
+  float2 lo = center - size + 0.5;
+  float2 hi = center + size - 0.5;
+
+  // 2. Physical 3-channel chromatic dispersion concentrated along the curved rim
+  float dispAmt = 0.11 * slope;
+  float2 uvR = clamp(fragCoord + disp * (1.0 - dispAmt), lo, hi);
+  float2 uvG = clamp(fragCoord + disp, lo, hi);
+  float2 uvB = clamp(fragCoord + disp * (1.0 + dispAmt), lo, hi);
+
+  half4 sR = img.eval(uvR);
+  half4 sG = img.eval(uvG);
+  half4 sB = img.eval(uvB);
+  float3 col = float3(float(sR.r), float(sG.g), float(sB.b));
+  float alphaBg = float(sG.a);
+
+  // 3. OriginOS 7 L1/L2 nonlinear vibrancy (saturation boost ~24% without blowing out highlights)
+  col = vibrancyAdjust(col, 1.24);
+
+  // 4. Per-pixel adaptive luminance tint calibrated to OriginOS 7 GLASS_EFFECT_L1/L2
+  float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
+  float e = smoothstep(0.35, 0.75, lum);
+  col = mix(col, float3(1.0 - e), 0.08 + 0.05 * e);
+
+  // Composite Telegram/Nekogram's theme foreground tint over refracted glass
+  half4 composited = srcOver(half4(foreground_color_premultiplied), half4(half3(col), half(alphaBg)));
+  float3 outRgb = float3(composited.rgb);
+
+  // 5. OriginOS 7 + QWEA0 Dual-Lobe Specular Rim (zero dead side outline, 4px crisp hairline)
+  // Detect dark vs light glass from foreground tint luminance to match OS7 L1/L2 rim intensity
+  float fgA = max(foreground_color_premultiplied.a, 0.001);
+  float fgLum = dot(foreground_color_premultiplied.rgb / fgA, float3(0.2126, 0.7152, 0.0722));
+  float isDarkGlass = 1.0 - smoothstep(0.30, 0.65, fgLum);
+
+  float2 lightDir = normalize(float2(-0.48, -0.877));
+  float facing = dot(nOut, -lightDir);
+  float lobeF = pow(max(facing, 0.0), 4.4);
+  float lobeB = pow(max(-facing, 0.0), 4.4);
+
+  float cov = clamp(0.5 - sdRaw / 1.5, 0.0, 1.0);
+  float hair = clamp(1.0 - abs(sd + 1.1) / 2.2, 0.0, 1.0) * cov;
+  float bandW = clamp(safeThick * 0.35, 3.0, 7.0);
+  float glowIn = clamp((-sd - 1.0) / 2.0, 0.0, 1.0);
+  float glow = glowIn * pow(clamp(1.0 - (-sd - 3.0) / bandW, 0.0, 1.0), 1.5) * cov;
+
+  // OriginOS 7 L1/L2 calibrated intensities: stronger crisp rim on dark glass, gentler on light glass
+  float rimStrength = mix(0.54, 0.78, isDarkGlass);
+  float rimSatBoost = mix(0.45, 0.28, isDarkGlass);
+  float spec = (hair * 0.72 * (lobeF + lobeB) + glow * 0.14 * lobeF) * rimStrength;
+
+  // Chromatic rim saturation (OriginOS 7 uLight1Saturation behavior)
+  float rimMask = clamp((hair + glow * 0.5) * (lobeF + lobeB), 0.0, 1.0);
+  outRgb = mix(outRgb, vibrancyAdjust(outRgb, 1.0 + rimSatBoost), rimMask * 0.6);
+  outRgb = clamp(outRgb + float3(spec), float3(0.0), float3(1.0));
+
+  return half4(half3(outRgb), composited.a);
 }
